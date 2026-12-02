@@ -2021,6 +2021,8 @@ async fn spawn_codex_appserver_process(
     // API key is injected as an env var (env_key=api_key) below, mirroring chat.rs's run_agent.
     if let Some(p) = &settings.codex_provider {
         args.extend(crate::agent::spawn::codex_provider_config_args(p));
+        // Provider-model metadata catalog → silences Codex's fallback-metadata warning.
+        args.extend(crate::agent::codex_catalog::catalog_config_args(p));
     }
 
     let mut cmd = Command::new(&codex_bin);
@@ -2681,6 +2683,7 @@ async fn codex_side_question(
     let codex_provider = adapter.codex_provider.clone();
     if let Some(ref p) = codex_provider {
         codex_args.extend(crate::agent::spawn::codex_provider_config_args(p));
+        codex_args.extend(crate::agent::codex_catalog::catalog_config_args(p));
     }
 
     // Model: a provider-pinned model wins; otherwise inherit the source run's model (skipping
@@ -2958,6 +2961,8 @@ mod tests {
             auth_env_var: auth_env_var.map(|s| s.to_string()),
             name: None,
             models: None,
+            models_auto: false,
+            model_refresh_secs: None,
             extra_env: None,
         }
     }

@@ -592,6 +592,21 @@ fn validate_ui_zoom(v: &serde_json::Value) -> Result<Option<f64>, String> {
     Ok(Some(f))
 }
 
+/// Parse a `codex_provider` patch value. `null` clears the provider; anything else
+/// must deserialize into a full credential (id/name/base_url/env_key required).
+/// Rejecting malformed input is better than silently persisting a half-written
+/// provider that would make `codex` fail at spawn time.
+fn parse_codex_provider_patch(
+    v: &serde_json::Value,
+) -> Result<Option<crate::models::CodexProviderCredential>, String> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(v.clone())
+        .map(Some)
+        .map_err(|e| format!("Invalid codex_provider: {}", e))
+}
+
 pub fn update_user_settings(patch: serde_json::Value) -> Result<UserSettings, String> {
     let mut all = load();
     if let Some(agent) = patch.get("default_agent").and_then(|v| v.as_str()) {
@@ -669,6 +684,20 @@ pub fn update_user_settings(patch: serde_json::Value) -> Result<UserSettings, St
     }
     if let Some(v) = patch.get("active_platform_id") {
         all.user.active_platform_id = if v.is_null() {
+            None
+        } else {
+            v.as_str().filter(|s| !s.is_empty()).map(|s| s.to_string())
+        };
+    }
+    // Codex third-party provider. Without these two branches the settings page's
+    // "Save" button wrote nothing: the patch was accepted, settings.json was
+    // rewritten (updated_at bumped), yet codex_provider never landed, so Codex kept
+    // launching with the ChatGPT login instead of the configured Responses endpoint.
+    if let Some(v) = patch.get("codex_provider") {
+        all.user.codex_provider = parse_codex_provider_patch(v)?;
+    }
+    if let Some(v) = patch.get("codex_transport") {
+        all.user.codex_transport = if v.is_null() {
             None
         } else {
             v.as_str().filter(|s| !s.is_empty()).map(|s| s.to_string())
@@ -866,6 +895,41 @@ mod tests {
     }
 
     #[test]
+    fn parse_codex_provider_patch_set_and_clear() {
+        // The exact shape the settings page sends for a Custom provider.
+        let v = serde_json::json!({
+            "id": "custom",
+            "name": "Custom",
+            "base_url": "http://127.0.0.1:3425/v1",
+            "env_key": "OPENAI_API_KEY",
+            "wire_api": "responses",
+            "model": "xingchiapi/gpt-6.1-sol",
+            "api_key": "sk-test"
+        });
+        let cred = parse_codex_provider_patch(&v)
+            .expect("valid provider should parse")
+            .expect("non-null patch yields a credential");
+        assert_eq!(cred.id, "custom");
+        assert_eq!(cred.base_url, "http://127.0.0.1:3425/v1");
+        assert_eq!(cred.env_key, "OPENAI_API_KEY");
+        assert_eq!(cred.model, "xingchiapi/gpt-6.1-sol");
+        assert_eq!(cred.api_key.as_deref(), Some("sk-test"));
+
+        // null clears the provider (the "CLI Auth" path).
+        assert!(parse_codex_provider_patch(&serde_json::Value::Null)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn parse_codex_provider_patch_rejects_malformed() {
+        // Missing required base_url/env_key must surface an error instead of
+        // silently persisting a provider Codex cannot use.
+        let v = serde_json::json!({ "id": "custom" });
+        assert!(parse_codex_provider_patch(&v).is_err());
+    }
+
+    #[test]
     fn migrate_empty_base_url_fills_from_defaults() {
         // Credential has base_url = "" (empty string), known defaults have a base_url.
         // Migration should populate the empty base_url from defaults.
@@ -876,6 +940,8 @@ mod tests {
             auth_env_var: None,
             name: None,
             models: None,
+            models_auto: false,
+            model_refresh_secs: None,
             extra_env: None,
         };
         let mut settings = make_settings_with_cred(cred);

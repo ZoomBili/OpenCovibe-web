@@ -396,8 +396,7 @@
             stroke="currentColor"
             stroke-width="2"
             stroke-linecap="round"
-            stroke-linejoin="round"
-            ><path d="M4 6h16M4 12h16M4 18h16" /></svg
+            stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16" /></svg
           >
           <svg
             class="hidden h-3.5 w-3.5 lg:block"
@@ -943,6 +942,11 @@
   >
     <div class="p-1">
       {#each models as m, i}
+        {#if m.source && (i === 0 || models[i - 1].source !== m.source)}
+          <div class="px-3 pt-2 pb-1 text-[10px] uppercase tracking-wide text-muted-foreground">
+            {m.source === "provider" ? t("model_group_provider") : t("model_group_builtin")}
+          </div>
+        {/if}
         <button
           class="flex w-full items-center gap-2 rounded-sm px-3 py-2 text-xs hover:bg-accent transition-colors {model ===
           m.value

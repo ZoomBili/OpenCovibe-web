@@ -209,6 +209,12 @@
   "settings_codexTransport_label": "交互式传输 (app-server)",
   "settings_codexTransport_desc": "默认开启——用 Codex 的双向 app-server 运行，绝大多数交互功能（审批、steer、fork/rewind/compact/goal、图片、实时输出）都依赖它。关闭则回退到单向 exec 旧传输（如旧版 Codex CLI 可用）。实验性。",
   "settings_codexProvider_model": "模型",
+  "settings_provider_autoFetch": "自动获取",
+  "settings_provider_refreshSecs": "刷新间隔（秒）",
+  "settings_provider_refresh": "刷新",
+  "settings_provider_loading": "获取中…",
+  "settings_provider_modelCount": "{count} 个模型",
+  "settings_provider_manualHint": "手动填写模型 ID",
   "settings_codexProvider_apiKey": "API Key",
   "settings_codexProvider_keyEnvNote": "启动时注入为 {env}。",
   "settings_codexProvider_save": "保存 provider",
@@ -1237,6 +1243,8 @@
   "notes_viewAll": "查看全部 {count} 个版本",
 
   "model_customModel": "自定义模型...",
+  "model_group_provider": "供应商",
+  "model_group_builtin": "内置",
   "model_placeholder": "模型 ID...",
   "model_set": "设置",
 

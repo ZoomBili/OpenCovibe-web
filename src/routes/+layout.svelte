@@ -59,6 +59,7 @@
   import { viewport } from "$lib/utils/viewport.svelte";
   import { TeamStore } from "$lib/stores/team-store.svelte";
   import { KeybindingStore } from "$lib/stores/keybindings.svelte";
+  import { setCodexProviderModel } from "$lib/stores";
   import { getTransport } from "$lib/transport";
   import {
     t,
@@ -108,6 +109,12 @@
   let sidebarFavorites = $state<PromptFavorite[]>([]);
   let favoriteRunIds = $derived(new Set(sidebarFavorites.map((f) => f.runId)));
   let settings = $state<UserSettings | null>(null);
+
+  // A Codex third-party provider pins a model that Codex's own model/list doesn't know
+  // about. Feed it to the catalog store so model pickers can list/select it app-wide.
+  $effect(() => {
+    setCodexProviderModel(settings?.codex_provider?.model, settings?.codex_provider?.name);
+  });
   let sidebarOpen = $state(true);
   /** Below `lg` the sidebar is an off-canvas drawer with its own open state. */
   let mobileSidebarOpen = $state(false);

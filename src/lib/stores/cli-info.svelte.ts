@@ -49,34 +49,299 @@ let _codex: CodexModelList | null = $state(null);
 let _codexLoading = false;
 let _codexLoaded = false;
 
-export function getCodexModels(): CliModelInfo[] {
-  return _codex?.models ?? [];
+// Third-party Codex providers (UserSettings.codex_provider) pin a provider-side model that
+// Codex's own `model/list` never returns — the catalog only knows first-party models. Keep
+// the pinned model here so every picker (SessionStatusBar, slash /model, composer) can offer
+// it; it is also the model spawn actually passes via `--model`, so it must be selectable.
+let _codexProvider: { model: string; name: string } | null = $state(null);
+
+export function setCodexProviderModel(model?: string | null, name?: string | null): void {
+  const trimmed = model?.trim() ?? "";
+  _codexProvider = trimmed ? { model: trimmed, name: name?.trim() || trimmed } : null;
 }
 
-/** The model marked `isDefault` in the live Codex catalog, if known. */
-export function getCodexDefaultModel(): string | undefined {
-  return _codex?.defaultModel ?? undefined;
+/** The provider-pinned model, if a third-party provider is configured. */
+export function getCodexProviderModel(): string | undefined {
+  return _codexProvider?.model;
+}
+
+// ── Provider model catalog (auto fetch) ──
+
+export interface ProviderModelSource {
+  agent: "codex" | "claude";
+  baseUrl: string;
+  apiKey?: string;
+  authStyle: "bearer" | "x-api-key";
+  /** Refresh interval in seconds; clamped to 5–3600, default 20. */
+  refreshSecs?: number;
+  /** Already-configured models, shown until the first successful fetch / after a failure. */
+  fallbackModels?: CliModelInfo[];
+}
+
+export const DEFAULT_PROVIDER_REFRESH_SECS = 20;
+
+/** Clamp a user-supplied refresh interval (seconds) into the supported range. */
+export function normalizeProviderRefreshSecs(value?: number | null): number {
+  const n = Math.round(Number(value));
+  return Number.isFinite(n) && n >= 5 && n <= 3600 ? n : DEFAULT_PROVIDER_REFRESH_SECS;
+}
+
+let _providerSource: ProviderModelSource | null = $state(null);
+let _providerSourceKey = "";
+let _providerModels: CliModelInfo[] = $state([]);
+let _providerError = $state("");
+let _providerFetchedAt: string | null = $state(null);
+let _providerLoading = $state(false);
+let _providerRequestSeq = 0;
+
+function asProviderModel(m: {
+  value?: string;
+  /** Friendly name from the provider; shown as the secondary description only. */
+  label?: string;
+  description?: string;
+  /** Reasoning levels the provider advertises for this model (`reasoning_levels`). */
+  reasoningLevels?: string[];
+  supportsEffort?: boolean;
+  supportedEffortLevels?: string[];
+}): CliModelInfo | null {
+  const value = (m.value ?? "").trim();
+  if (!value) return null;
+  const label = (m.label ?? "").trim();
+  // Merge both provider spellings and drop duplicates/blanks. A model that advertises
+  // reasoning levels supports effort; passing them through is what keeps the picker's
+  // 思考深度 group enabled instead of greyed out (or hidden for provider-only lists).
+  const levels = [
+    ...new Set(
+      [...(m.reasoningLevels ?? []), ...(m.supportedEffortLevels ?? [])]
+        .map((level) => level.trim())
+        .filter(Boolean),
+    ),
+  ];
+  // Pickers show the raw provider id — that is exactly what `--model` receives. The
+  // provider's display name (if any) stays as the secondary description.
+  return {
+    value,
+    displayName: value,
+    description: (m.description ?? "").trim() || (label && label !== value ? label : ""),
+    supportsEffort: levels.length > 0 ? true : m.supportsEffort,
+    supportedEffortLevels: levels.length > 0 ? levels : m.supportedEffortLevels,
+    source: "provider",
+  };
+}
+
+/** Point the shared provider catalog at a configuration. Idempotent for identical configs. */
+export function setProviderModelSource(source: ProviderModelSource | null): void {
+  const normalized = source
+    ? {
+        ...source,
+        baseUrl: source.baseUrl.trim(),
+        apiKey: source.apiKey?.trim() || undefined,
+        refreshSecs: normalizeProviderRefreshSecs(source.refreshSecs),
+        fallbackModels: (source.fallbackModels ?? [])
+          .map((m) =>
+            asProviderModel({
+              value: m.value,
+              label: m.displayName,
+              description: m.description,
+              supportsEffort: m.supportsEffort,
+              supportedEffortLevels: m.supportedEffortLevels,
+            }),
+          )
+          .filter((m): m is CliModelInfo => !!m),
+      }
+    : null;
+  // Only the endpoint/auth shape defines the catalog identity. apiKey/interval changes keep
+  // the fetched list and simply update the source (typing a key must not refetch per keystroke).
+  const key = normalized ? `${normalized.agent}|${normalized.baseUrl}|${normalized.authStyle}` : "";
+  if (key === _providerSourceKey) {
+    if (
+      normalized &&
+      (normalized.apiKey !== _providerSource?.apiKey ||
+        normalized.refreshSecs !== _providerSource?.refreshSecs)
+    ) {
+      _providerSource = normalized;
+    }
+    return;
+  }
+  _providerSourceKey = key;
+  _providerSource = normalized;
+  _providerModels = normalized?.fallbackModels ?? [];
+  _providerError = "";
+  _providerFetchedAt = null;
+  _providerRequestSeq += 1; // invalidate in-flight requests from the previous source
+  if (normalized?.baseUrl) void refreshProviderModels(true);
+}
+
+export function getProviderModelSource(): ProviderModelSource | null {
+  return _providerSource;
+}
+
+export function getProviderRefreshSecs(): number {
+  return normalizeProviderRefreshSecs(_providerSource?.refreshSecs);
+}
+
+export function getProviderModels(): CliModelInfo[] {
+  return _providerModels;
+}
+
+export function getProviderModelsError(): string {
+  return _providerError;
+}
+
+export function getProviderModelsFetchedAt(): string | null {
+  return _providerFetchedAt;
+}
+
+export function isProviderModelsLoading(): boolean {
+  return _providerLoading;
+}
+
+/** Fetch the configured provider's model list. Failures keep the last good list. */
+export async function refreshProviderModels(_force = false): Promise<void> {
+  const source = _providerSource;
+  if (!source || !source.baseUrl) return;
+  const seq = ++_providerRequestSeq;
+  _providerLoading = true;
+  try {
+    const result = await api.listProviderModels({
+      baseUrl: source.baseUrl,
+      apiKey: source.apiKey,
+      authStyle: source.authStyle,
+    });
+    if (seq !== _providerRequestSeq) return;
+    _providerModels = result.models
+      .map((m) =>
+        asProviderModel({
+          value: m.id,
+          label: m.display_name,
+          description: m.description,
+          reasoningLevels: m.reasoning_levels,
+        }),
+      )
+      .filter((m): m is CliModelInfo => !!m);
+    _providerFetchedAt = result.fetched_at;
+    _providerError = "";
+    dbg("cli-info", "provider models loaded", { count: _providerModels.length });
+  } catch (e) {
+    if (seq !== _providerRequestSeq) return;
+    _providerError = e instanceof Error ? e.message : String(e);
+    dbgWarn("cli-info", "provider models fetch failed", e);
+  } finally {
+    if (seq === _providerRequestSeq) _providerLoading = false;
+  }
 }
 
 /**
- * Resolve the model list to show for an agent, folding in third-party platform models.
- * Centralizes the `agent === "codex" ? getCodexModels() : …CLI/platform…` branch that
- * was copy-pasted across ModelSelector, SessionStatusBar, and the chat page.
+ * Start polling the provider catalog at the configured interval. Returns a cleanup function;
+ * call from an `$effect` so the timer follows the source/interval. Refreshes immediately when
+ * the tab becomes visible again.
+ */
+export function startProviderModelPolling(intervalSecs?: number): () => void {
+  const secs = normalizeProviderRefreshSecs(intervalSecs ?? _providerSource?.refreshSecs);
+  if (typeof window === "undefined") return () => {};
+  const tick = () => {
+    if (typeof document !== "undefined" && document.hidden) return;
+    void refreshProviderModels(true);
+  };
+  const onVisible = () => {
+    if (typeof document !== "undefined" && !document.hidden) void refreshProviderModels(true);
+  };
+  const timer = setInterval(tick, secs * 1000);
+  document.addEventListener("visibilitychange", onVisible);
+  return () => {
+    clearInterval(timer);
+    document.removeEventListener("visibilitychange", onVisible);
+  };
+}
+
+function withSource(models: CliModelInfo[], source: "provider" | "builtin"): CliModelInfo[] {
+  return models.map((m) => (m.source ? m : { ...m, source }));
+}
+
+function dedupeModels(models: CliModelInfo[]): CliModelInfo[] {
+  const seen = new Set<string>();
+  const out: CliModelInfo[] = [];
+  for (const m of models) {
+    if (!m.value || seen.has(m.value)) continue;
+    seen.add(m.value);
+    out.push(m);
+  }
+  return out;
+}
+
+function isProviderActive(agent: "codex" | "claude"): boolean {
+  return _providerSource?.agent === agent && !!_providerSource.baseUrl;
+}
+
+export function getCodexModels(): CliModelInfo[] {
+  if (isProviderActive("codex")) {
+    const provider = dedupeModels(withSource(_providerModels, "provider"));
+    const pin = _codexProvider?.model;
+    if (pin && !provider.some((m) => m.value === pin)) {
+      return [
+        {
+          value: pin,
+          displayName: pin,
+          description: _codexProvider?.name ?? "",
+          source: "provider",
+        },
+        ...provider,
+      ];
+    }
+    return provider;
+  }
+
+  const base = withSource(_codex?.models ?? [], "builtin");
+  const provider = _codexProvider;
+  if (!provider || base.some((m) => m.value === provider.model)) return base;
+  return [
+    {
+      value: provider.model,
+      displayName: provider.model,
+      description: provider.name,
+      supportsEffort: undefined,
+      supportedEffortLevels: undefined,
+      supportsAdaptiveThinking: undefined,
+      source: "builtin",
+    },
+    ...base,
+  ];
+}
+
+/** The model the picker should treat as current when none is explicitly selected:
+ *  a configured provider pins the model, so it wins over the catalog default. */
+export function getCodexDefaultModel(): string | undefined {
+  if (isProviderActive("codex")) {
+    return _codexProvider?.model || getProviderModels()[0]?.value || _codex?.defaultModel;
+  }
+  return _codexProvider?.model ?? _codex?.defaultModel ?? undefined;
+}
+
+/**
+ * Resolve the model list to show for an agent, folding in third-party provider models.
  *
- * - Codex → the live Codex catalog (platform models don't apply).
- * - Other agents → platform models when present (see `merge`), else the CLI catalog.
- *   - `merge: false` (default): platform models REPLACE the CLI list when non-empty.
- *   - `merge: true`: platform models are PREPENDED to the CLI list (used where label
- *     lookups need to resolve both platform and CLI model values).
+ * - Codex → provider catalog while a provider is active (built-in hidden: it needs native
+ *   Codex auth), else the live Codex catalog.
+ * - Claude → "供应商" group (fetched, falling back to configured platform models) followed by
+ *   the CLI's built-in aliases ("内置"), which map to provider models through the tier env.
+ *   With no third-party platform, only the built-in aliases remain.
  */
 export function getModelsForAgent(
   agent: string,
   opts: { platformModels?: CliModelInfo[]; merge?: boolean } = {},
 ): CliModelInfo[] {
   if (agent === "codex") return getCodexModels();
+
+  const builtin = withSource(getCliModels(), "builtin");
   const platform = opts.platformModels ?? [];
-  if (opts.merge) return [...platform, ...getCliModels()];
-  return platform.length > 0 ? platform : getCliModels();
+  const providerActive = isProviderActive("claude");
+  if (!providerActive && platform.length === 0) return builtin;
+
+  const provider =
+    _providerModels.length > 0
+      ? withSource(_providerModels, "provider")
+      : withSource(platform, "provider");
+  return dedupeModels([...provider, ...builtin]);
 }
 
 export async function loadCodexModels(force = false): Promise<CodexModelList | null> {

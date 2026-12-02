@@ -3,7 +3,19 @@
   import { goto } from "$app/navigation";
   import { page } from "$app/stores";
   import * as api from "$lib/api";
-  import { loadCliInfo, KeybindingStore } from "$lib/stores";
+  import {
+    loadCliInfo,
+    KeybindingStore,
+    setCodexProviderModel,
+    setProviderModelSource,
+    startProviderModelPolling,
+    getProviderModels,
+    getProviderModelsError,
+    getProviderModelsFetchedAt,
+    isProviderModelsLoading,
+    normalizeProviderRefreshSecs,
+    refreshProviderModels,
+  } from "$lib/stores";
   import type {
     UserSettings,
     AgentSettings,
@@ -127,6 +139,9 @@
   let modelOpus = $state("");
   let modelSonnet = $state("");
   let modelHaiku = $state("");
+  // Provider model auto-fetch (Claude platform form).
+  let modelsAuto = $state(false);
+  let modelRefreshSecs = $state(20);
   let selectedPlatformId = $state<string | null>(null);
   let platformCredentials = $state<PlatformCredential[]>([]);
   let platformExtraEnv = $state<Array<{ key: string; value: string }>>([]);
@@ -672,6 +687,8 @@
   let codexProviderKey = $state("");
   let codexProviderModel = $state("");
   let codexProviderBaseUrl = $state(""); // editable for "custom"
+  let codexProviderModelAuto = $state(false);
+  let codexProviderRefreshSecs = $state(20);
   // Auth Mode toggle, mirroring Claude: "cli" = codex login (provider None),
   // "app" = app points Codex at a third-party Responses provider. Explicit
   // state (not derived) so "app" can be selected before a preset is picked.
@@ -688,7 +705,98 @@
       codexProviderKey = cp.api_key ?? "";
       codexProviderModel = cp.model ?? "";
       codexProviderBaseUrl = cp.base_url ?? "";
+      codexProviderModelAuto = cp.model_auto ?? false;
+      codexProviderRefreshSecs = normalizeProviderRefreshSecs(cp.model_refresh_secs);
       codexAuthMode = "app";
+    }
+  });
+
+  // Keep the shared Codex model catalog in sync after loading/saving/clearing the provider,
+  // so the chat model picker immediately shows (or drops) the provider-pinned model.
+  $effect(() => {
+    setCodexProviderModel(settings?.codex_provider?.model, settings?.codex_provider?.name);
+  });
+
+  // Point the shared provider catalog at whichever form is currently being edited, and poll
+  // only while "auto fetch" is on (manual mode has nothing to refresh).
+  $effect(() => {
+    const tab = activeTab;
+    let stop: (() => void) | undefined;
+
+    if (
+      tab === "connection" &&
+      codexAuthMode === "app" &&
+      codexProviderId &&
+      codexProviderModelAuto &&
+      codexProviderBaseUrl.trim()
+    ) {
+      setProviderModelSource({
+        agent: "codex",
+        baseUrl: codexProviderBaseUrl,
+        apiKey: codexProviderKey.trim() || undefined,
+        authStyle: "bearer",
+        refreshSecs: codexProviderRefreshSecs,
+        fallbackModels: codexProviderModel
+          ? [{ value: codexProviderModel, displayName: codexProviderModel, description: "" }]
+          : [],
+      });
+      stop = startProviderModelPolling(codexProviderRefreshSecs);
+    } else if (
+      tab === "general" &&
+      selectedPlatformId &&
+      selectedPlatformId !== "anthropic" &&
+      modelsAuto &&
+      anthropicBaseUrl.trim()
+    ) {
+      setProviderModelSource({
+        agent: "claude",
+        baseUrl: anthropicBaseUrl,
+        apiKey: anthropicApiKey.trim() || undefined,
+        authStyle: selectedPlatform?.auth_env_var === "ANTHROPIC_API_KEY" ? "x-api-key" : "bearer",
+        refreshSecs: modelRefreshSecs,
+        fallbackModels: [modelOpus, modelSonnet, modelHaiku]
+          .filter((v) => !!v.trim())
+          .map((v) => ({ value: v, displayName: v, description: "" })),
+      });
+      stop = startProviderModelPolling(modelRefreshSecs);
+    } else {
+      setProviderModelSource(null);
+    }
+    return stop;
+  });
+
+  // When the fetched catalog arrives, seed the form's default choices (first model / first
+  // three tiers). Existing selections that are still offered are kept.
+  $effect(() => {
+    const list = getProviderModels();
+    if (list.length === 0) return;
+
+    if (
+      activeTab === "connection" &&
+      codexProviderModelAuto &&
+      codexAuthMode === "app" &&
+      (!codexProviderModel || !list.some((m) => m.value === codexProviderModel))
+    ) {
+      codexProviderModel = list[0].value;
+    }
+
+    if (activeTab === "general" && modelsAuto && selectedPlatformId !== "anthropic") {
+      const values = list.map((m) => m.value);
+      let changed = false;
+      if (!modelOpus || !values.includes(modelOpus)) {
+        modelOpus = values[0] ?? "";
+        changed = true;
+      }
+      if (!modelSonnet || !values.includes(modelSonnet)) {
+        modelSonnet = values[1] ?? values[0] ?? "";
+        changed = true;
+      }
+      if (!modelHaiku || !values.includes(modelHaiku)) {
+        modelHaiku = values[2] ?? values[1] ?? values[0] ?? "";
+        changed = true;
+      }
+      // Persist the seeded tiers so the next spawn injects them even without a manual edit.
+      if (changed) persistCurrentPlatform();
     }
   });
 
@@ -718,14 +826,20 @@
     }
     const preset = CODEX_PROVIDER_PRESETS.find((p) => p.id === codexProviderId);
     if (!preset) return;
+    const autoModel =
+      codexProviderModelAuto && !codexProviderModel.trim()
+        ? (getProviderModels()[0]?.value ?? "")
+        : "";
     const cred: CodexProviderCredential = {
       id: preset.id,
       name: preset.name,
       base_url: codexProviderBaseUrl.trim() || preset.base_url,
       env_key: preset.env_key,
       wire_api: "responses",
-      model: codexProviderModel.trim(),
+      model: codexProviderModel.trim() || autoModel,
       api_key: preset.keyless ? undefined : codexProviderKey.trim() || undefined,
+      model_auto: codexProviderModelAuto,
+      model_refresh_secs: normalizeProviderRefreshSecs(codexProviderRefreshSecs),
     };
     settings = await api.updateUserSettings({
       codex_provider: cred,
@@ -1218,6 +1332,8 @@
       anthropicApiKey = "";
       anthropicBaseUrl = "";
       platformExtraEnv = [];
+      modelsAuto = false;
+      modelRefreshSecs = 20;
       return;
     }
     const cred = findCredential(platformCredentials, platformId);
@@ -1231,6 +1347,8 @@
     modelOpus = o;
     modelSonnet = s;
     modelHaiku = h;
+    modelsAuto = cred?.models_auto ?? false;
+    modelRefreshSecs = normalizeProviderRefreshSecs(cred?.model_refresh_secs);
     // extra_env: credential explicit value (including {}) takes priority; undefined falls back to preset
     const extraEnv = cred?.extra_env !== undefined ? cred.extra_env : (preset?.extra_env ?? {});
     platformExtraEnv = Object.entries(extraEnv).map(([key, value]) => ({ key, value }));
@@ -1252,7 +1370,19 @@
     // Compress 3 tier inputs → models array; undefined when all empty (→ backend preset fallback).
     // Do NOT fall back to preset?.models here — undefined means "use provider defaults",
     // and baking preset values into credential would prevent future preset updates from taking effect.
-    const modelsToSave = compressModelsFromTiers(modelOpus, modelSonnet, modelHaiku);
+    let modelsToSave = compressModelsFromTiers(modelOpus, modelSonnet, modelHaiku);
+    // Auto mode with nothing selected yet: seed the tiers from the fetched catalog so a spawn
+    // right after saving still injects concrete provider models.
+    if (modelsAuto && !modelsToSave) {
+      const fetched = getProviderModels().map((m) => m.value);
+      if (fetched.length > 0) {
+        modelsToSave = [
+          fetched[0],
+          fetched[1] ?? fetched[0],
+          fetched[2] ?? fetched[1] ?? fetched[0],
+        ];
+      }
+    }
 
     // Convert extra_env array back to Record, filter empty keys, warn on duplicates
     const extraEnvRecord: Record<string, string> = {};
@@ -1284,6 +1414,8 @@
       base_url: anthropicBaseUrl || preset?.base_url || undefined,
       auth_env_var: selectedPlatform?.auth_env_var ?? preset?.auth_env_var,
       models: modelsToSave,
+      models_auto: modelsAuto,
+      model_refresh_secs: normalizeProviderRefreshSecs(modelRefreshSecs),
       ...(extraEnvToSave !== undefined ? { extra_env: extraEnvToSave } : {}),
     });
   }
@@ -2930,45 +3062,149 @@
                 {@const phSonnet = presetSonnet || t("settings_general_modelsPlaceholder")}
                 {@const phHaiku = presetHaiku || t("settings_general_modelsPlaceholder")}
                 <div>
-                  <label class="text-sm font-medium mb-1.5 block"
-                    >{t("settings_general_models")}</label
-                  >
-                  <div class="mt-1 space-y-1.5">
-                    <div class="flex items-center gap-2">
-                      <span class="text-xs text-muted-foreground w-24 shrink-0 text-right"
-                        >{t("settings_general_modelOpus")}</span
-                      >
-                      <Input
-                        bind:value={modelOpus}
-                        placeholder={phOpus}
-                        class="flex-1 font-mono text-xs"
-                        onblur={() => persistCurrentPlatform()}
+                  <div class="flex items-center justify-between gap-2 mb-1.5">
+                    <label class="text-sm font-medium">{t("settings_general_models")}</label>
+                    <label
+                      class="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        class="rounded"
+                        bind:checked={modelsAuto}
+                        onchange={() => persistCurrentPlatform()}
                       />
-                    </div>
-                    <div class="flex items-center gap-2">
-                      <span
-                        class="text-xs text-muted-foreground w-24 shrink-0 text-right font-medium"
-                        >{t("settings_general_modelSonnet")}</span
-                      >
-                      <Input
-                        bind:value={modelSonnet}
-                        placeholder={phSonnet}
-                        class="flex-1 font-mono text-xs"
-                        onblur={() => persistCurrentPlatform()}
-                      />
-                    </div>
-                    <div class="flex items-center gap-2">
-                      <span class="text-xs text-muted-foreground w-24 shrink-0 text-right"
-                        >{t("settings_general_modelHaiku")}</span
-                      >
-                      <Input
-                        bind:value={modelHaiku}
-                        placeholder={phHaiku}
-                        class="flex-1 font-mono text-xs"
-                        onblur={() => persistCurrentPlatform()}
-                      />
-                    </div>
+                      {t("settings_provider_autoFetch")}
+                    </label>
                   </div>
+                  {#if modelsAuto}
+                    <div class="mt-1 space-y-1.5">
+                      <div class="flex items-center gap-2">
+                        <span class="text-xs text-muted-foreground w-24 shrink-0 text-right"
+                          >{t("settings_general_modelOpus")}</span
+                        >
+                        <select
+                          class="flex-1 rounded-md border px-2 py-1.5 text-xs bg-background font-mono"
+                          bind:value={modelOpus}
+                          onchange={() => persistCurrentPlatform()}
+                        >
+                          {#if modelOpus && !getProviderModels().some((m) => m.value === modelOpus)}
+                            <option value={modelOpus}>{modelOpus}</option>
+                          {/if}
+                          {#each getProviderModels() as m (m.value)}
+                            <option value={m.value}>{m.displayName}</option>
+                          {/each}
+                        </select>
+                      </div>
+                      <div class="flex items-center gap-2">
+                        <span class="text-xs text-muted-foreground w-24 shrink-0 text-right"
+                          >{t("settings_general_modelSonnet")}</span
+                        >
+                        <select
+                          class="flex-1 rounded-md border px-2 py-1.5 text-xs bg-background font-mono"
+                          bind:value={modelSonnet}
+                          onchange={() => persistCurrentPlatform()}
+                        >
+                          {#if modelSonnet && !getProviderModels().some((m) => m.value === modelSonnet)}
+                            <option value={modelSonnet}>{modelSonnet}</option>
+                          {/if}
+                          {#each getProviderModels() as m (m.value)}
+                            <option value={m.value}>{m.displayName}</option>
+                          {/each}
+                        </select>
+                      </div>
+                      <div class="flex items-center gap-2">
+                        <span class="text-xs text-muted-foreground w-24 shrink-0 text-right"
+                          >{t("settings_general_modelHaiku")}</span
+                        >
+                        <select
+                          class="flex-1 rounded-md border px-2 py-1.5 text-xs bg-background font-mono"
+                          bind:value={modelHaiku}
+                          onchange={() => persistCurrentPlatform()}
+                        >
+                          {#if modelHaiku && !getProviderModels().some((m) => m.value === modelHaiku)}
+                            <option value={modelHaiku}>{modelHaiku}</option>
+                          {/if}
+                          {#each getProviderModels() as m (m.value)}
+                            <option value={m.value}>{m.displayName}</option>
+                          {/each}
+                        </select>
+                      </div>
+                    </div>
+                    <div
+                      class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground"
+                    >
+                      <label class="flex items-center gap-1">
+                        {t("settings_provider_refreshSecs")}
+                        <input
+                          type="number"
+                          min="5"
+                          max="3600"
+                          step="1"
+                          class="w-20 rounded-md border px-2 py-1 bg-background font-mono"
+                          bind:value={modelRefreshSecs}
+                          onchange={() => {
+                            modelRefreshSecs = normalizeProviderRefreshSecs(modelRefreshSecs);
+                            persistCurrentPlatform();
+                          }}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        class="rounded-md border px-2 py-1 hover:bg-accent disabled:opacity-50"
+                        disabled={isProviderModelsLoading()}
+                        onclick={() => refreshProviderModels(true)}
+                      >
+                        {t("settings_provider_refresh")}
+                      </button>
+                      <span>
+                        {isProviderModelsLoading()
+                          ? t("settings_provider_loading")
+                          : t("settings_provider_modelCount", {
+                              count: String(getProviderModels().length),
+                            })}
+                      </span>
+                    </div>
+                    {#if getProviderModelsError()}
+                      <p class="mt-1 text-[11px] text-red-400">{getProviderModelsError()}</p>
+                    {/if}
+                  {:else}
+                    <div class="mt-1 space-y-1.5">
+                      <div class="flex items-center gap-2">
+                        <span class="text-xs text-muted-foreground w-24 shrink-0 text-right"
+                          >{t("settings_general_modelOpus")}</span
+                        >
+                        <Input
+                          bind:value={modelOpus}
+                          placeholder={phOpus}
+                          class="flex-1 font-mono text-xs"
+                          onblur={() => persistCurrentPlatform()}
+                        />
+                      </div>
+                      <div class="flex items-center gap-2">
+                        <span
+                          class="text-xs text-muted-foreground w-24 shrink-0 text-right font-medium"
+                          >{t("settings_general_modelSonnet")}</span
+                        >
+                        <Input
+                          bind:value={modelSonnet}
+                          placeholder={phSonnet}
+                          class="flex-1 font-mono text-xs"
+                          onblur={() => persistCurrentPlatform()}
+                        />
+                      </div>
+                      <div class="flex items-center gap-2">
+                        <span class="text-xs text-muted-foreground w-24 shrink-0 text-right"
+                          >{t("settings_general_modelHaiku")}</span
+                        >
+                        <Input
+                          bind:value={modelHaiku}
+                          placeholder={phHaiku}
+                          class="flex-1 font-mono text-xs"
+                          onblur={() => persistCurrentPlatform()}
+                        />
+                      </div>
+                    </div>
+                  {/if}
                   <p class="mt-1 text-xs text-muted-foreground">
                     {t("settings_general_modelsHelp")}
                   </p>
@@ -3396,14 +3632,78 @@
 
                       <!-- Model -->
                       <div>
-                        <span class="text-xs font-medium text-muted-foreground"
-                          >{t("settings_codexProvider_model")}</span
-                        >
-                        <input
-                          class="mt-1 w-full rounded-md border px-3 py-2 text-sm bg-background font-mono"
-                          placeholder="gpt-5.1"
-                          bind:value={codexProviderModel}
-                        />
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="text-xs font-medium text-muted-foreground"
+                            >{t("settings_codexProvider_model")}</span
+                          >
+                          <label
+                            class="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              class="rounded"
+                              bind:checked={codexProviderModelAuto}
+                            />
+                            {t("settings_provider_autoFetch")}
+                          </label>
+                        </div>
+                        {#if codexProviderModelAuto}
+                          <select
+                            class="mt-1 w-full rounded-md border px-3 py-2 text-sm bg-background font-mono"
+                            bind:value={codexProviderModel}
+                          >
+                            {#if codexProviderModel && !getProviderModels().some((m) => m.value === codexProviderModel)}
+                              <option value={codexProviderModel}>{codexProviderModel}</option>
+                            {/if}
+                            {#each getProviderModels() as m (m.value)}
+                              <option value={m.value}>{m.displayName}</option>
+                            {/each}
+                          </select>
+                          <div
+                            class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground"
+                          >
+                            <label class="flex items-center gap-1">
+                              {t("settings_provider_refreshSecs")}
+                              <input
+                                type="number"
+                                min="5"
+                                max="3600"
+                                step="1"
+                                class="w-20 rounded-md border px-2 py-1 bg-background font-mono"
+                                bind:value={codexProviderRefreshSecs}
+                                onchange={() =>
+                                  (codexProviderRefreshSecs =
+                                    normalizeProviderRefreshSecs(codexProviderRefreshSecs))}
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              class="rounded-md border px-2 py-1 hover:bg-accent disabled:opacity-50"
+                              disabled={isProviderModelsLoading()}
+                              onclick={() => refreshProviderModels(true)}
+                            >
+                              {t("settings_provider_refresh")}
+                            </button>
+                            <span>
+                              {isProviderModelsLoading()
+                                ? t("settings_provider_loading")
+                                : t("settings_provider_modelCount", {
+                                    count: String(getProviderModels().length),
+                                  })}
+                            </span>
+                          </div>
+                          {#if getProviderModelsError()}
+                            <p class="mt-1 text-[11px] text-red-400">
+                              {getProviderModelsError()}
+                            </p>
+                          {/if}
+                        {:else}
+                          <input
+                            class="mt-1 w-full rounded-md border px-3 py-2 text-sm bg-background font-mono"
+                            placeholder="gpt-5.1"
+                            bind:value={codexProviderModel}
+                          />
+                        {/if}
                       </div>
 
                       <!-- API key (skipped for keyless local providers) -->

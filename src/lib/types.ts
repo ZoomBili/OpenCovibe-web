@@ -507,6 +507,8 @@ export interface CliModelInfo {
   supportsEffort?: boolean;
   supportedEffortLevels?: string[];
   supportsAdaptiveThinking?: boolean;
+  /** UI-only: which group this entry belongs to in the model picker. */
+  source?: "provider" | "builtin";
 }
 
 export interface CliCommand {
@@ -1649,6 +1651,10 @@ export interface PlatformCredential {
   auth_env_var?: string;
   name?: string;
   models?: string[];
+  /** Tier models come from the provider's fetched catalog (UI preference). */
+  models_auto?: boolean;
+  /** Provider model-list refresh interval, seconds (None → 20). */
+  model_refresh_secs?: number;
   extra_env?: Record<string, string>;
 }
 
@@ -1662,6 +1668,24 @@ export interface CodexProviderCredential {
   wire_api: string;
   model: string;
   api_key?: string;
+  /** Model was picked from the provider's fetched catalog (UI preference). */
+  model_auto?: boolean;
+  /** Provider model-list refresh interval, seconds (None → 20). */
+  model_refresh_secs?: number;
+}
+
+/** One model returned by a provider's `GET /models` endpoint. */
+export interface ProviderModelInfo {
+  id: string;
+  display_name?: string;
+  description?: string;
+  context_window?: number;
+  reasoning_levels?: string[];
+}
+
+export interface ProviderModelList {
+  models: ProviderModelInfo[];
+  fetched_at: string;
 }
 
 /** BTW side question streaming events (from Tauri) */

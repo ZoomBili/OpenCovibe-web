@@ -209,6 +209,12 @@
   "settings_codexTransport_label": "Interactive transport (app-server)",
   "settings_codexTransport_desc": "On by default — runs Codex over its bidirectional app-server, which powers most interactive features (approvals, steer, fork/rewind/compact/goal, images, live output). Turn off to fall back to the legacy one-shot exec transport (e.g. for older Codex CLIs). Experimental.",
   "settings_codexProvider_model": "Model",
+  "settings_provider_autoFetch": "Auto-fetch",
+  "settings_provider_refreshSecs": "Refresh (s)",
+  "settings_provider_refresh": "Refresh",
+  "settings_provider_loading": "Fetching…",
+  "settings_provider_modelCount": "{count} models",
+  "settings_provider_manualHint": "Enter the model id manually",
   "settings_codexProvider_apiKey": "API Key",
   "settings_codexProvider_keyEnvNote": "Injected at launch as {env}.",
   "settings_codexProvider_save": "Save provider",
@@ -1237,6 +1243,8 @@
   "notes_viewAll": "View all {count} versions",
 
   "model_customModel": "Custom model...",
+  "model_group_provider": "Provider",
+  "model_group_builtin": "Built-in",
   "model_placeholder": "model-id...",
   "model_set": "Set",
 

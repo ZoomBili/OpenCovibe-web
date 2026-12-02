@@ -454,6 +454,13 @@ pub struct PlatformCredential {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<String>>,
+    /// UI preference: the tier models come from the provider's fetched catalog.
+    /// Spawn semantics are unchanged — the resolved tier models are still persisted in `models`.
+    #[serde(default)]
+    pub models_auto: bool,
+    /// Auto-refresh interval for the provider model list, in seconds. None → 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_refresh_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_env: Option<HashMap<String, String>>,
 }
@@ -479,6 +486,13 @@ pub struct CodexProviderCredential {
     /// API key. Optional for keyless local providers (e.g. Ollama).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// UI preference: the model was picked from the provider's fetched catalog.
+    /// Spawn semantics are unchanged — a concrete `model` is still saved.
+    #[serde(default)]
+    pub model_auto: bool,
+    /// Auto-refresh interval for the provider model list, in seconds. None → 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_refresh_secs: Option<u32>,
 }
 
 fn default_wire_api() -> String {
@@ -1141,6 +1155,29 @@ pub struct CodexModelList {
     /// The model marked `isDefault` in the catalog — used when the user hasn't picked one.
     #[serde(rename = "defaultModel", skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+}
+
+/// One model returned by a provider's `GET /models` endpoint (OpenAI/Anthropic compatible).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderModelInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Context window reported by the provider (`context_window` / `context_length`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    /// Reasoning efforts the provider says the model supports (`low`/`medium`/`high`/…).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_levels: Option<Vec<String>>,
+}
+
+/// Provider model catalog fetched on demand by the settings page / model pickers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderModelList {
+    pub models: Vec<ProviderModelInfo>,
+    pub fetched_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

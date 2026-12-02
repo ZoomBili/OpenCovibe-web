@@ -218,6 +218,11 @@
     {#if models.length > 0}
       <div class="max-h-[240px] overflow-y-auto">
         {#each models as model, i (model.value)}
+          {#if model.source && (i === 0 || models[i - 1].source !== model.source)}
+            <div class="px-3 pt-2 pb-1 text-[10px] uppercase tracking-wide text-muted-foreground">
+              {model.source === "provider" ? t("model_group_provider") : t("model_group_builtin")}
+            </div>
+          {/if}
           <button
             data-sub-index={i}
             class="flex w-full items-center gap-2 px-3 py-2 text-left text-sm transition-colors {i ===

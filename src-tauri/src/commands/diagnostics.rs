@@ -1,12 +1,13 @@
 use crate::agent::claude_stream::augmented_path;
 use crate::agent::ssh::{expand_local_tilde, shell_escape};
 use crate::models::{
-    AgentsMdInfo, ApiTestResult, AuthDiagnostics, ClaudeMdInfo, CliCheckResult, CliDiagnostics,
-    CliDistTags, CodexAuthResult, ConfigDiagnostics, ConfigIssue, DiagnosticsReport,
-    LocalProxyStatus, ProjectDiagnostics, ProjectInitStatus, RemoteTestResult, ServicesDiagnostics,
-    SshKeyInfo, SystemDiagnostics,
+    now_iso, AgentsMdInfo, ApiTestResult, AuthDiagnostics, ClaudeMdInfo, CliCheckResult,
+    CliDiagnostics, CliDistTags, CodexAuthResult, ConfigDiagnostics, ConfigIssue,
+    DiagnosticsReport, LocalProxyStatus, ProjectDiagnostics, ProjectInitStatus, ProviderModelInfo,
+    ProviderModelList, RemoteTestResult, ServicesDiagnostics, SshKeyInfo, SystemDiagnostics,
 };
 use crate::process_ext::HideConsole;
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
@@ -517,6 +518,165 @@ pub async fn test_api_connectivity(
     model: String,
 ) -> Result<ApiTestResult, String> {
     Ok(test_api_inner(&api_key, &base_url, &auth_env_var, &model).await)
+}
+
+// ── Provider model catalog ──
+
+/// Build the models endpoint for a provider base URL.
+///
+/// Presets usually already include `/v1` (Codex: `…/v1`; Claude: `…/anthropic` or a bare
+/// `host:port`). Append `/models` to a `/v1` base, otherwise insert `/v1/models` — this keeps
+/// both conventions working without asking the user which flavour they pasted.
+fn provider_models_url(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return String::new();
+    }
+    if base.ends_with("/v1") {
+        format!("{}/models", base)
+    } else {
+        format!("{}/v1/models", base)
+    }
+}
+
+/// Parse the common provider model-list shapes: OpenAI/Anthropic `{data:[…]}`,
+/// `{models:[…]}`, or a bare array. Dedupes by id while preserving provider order.
+/// Extract reasoning effort names from the common provider shapes:
+/// `reasoning_levels: ["low", …]`, `supported_reasoning_levels: [{effort}, …]`, or Codex's
+/// `supportedReasoningEfforts: [{reasoningEffort}, …]`.
+fn parse_reasoning_levels(m: &serde_json::Value) -> Option<Vec<String>> {
+    let arr = [
+        "reasoning_levels",
+        "supported_reasoning_levels",
+        "supportedReasoningEfforts",
+    ]
+    .iter()
+    .find_map(|k| m.get(*k).and_then(|v| v.as_array()))?;
+    let mut out = Vec::new();
+    for item in arr {
+        let effort = item.as_str().or_else(|| {
+            item.get("effort")
+                .and_then(|v| v.as_str())
+                .or_else(|| item.get("reasoningEffort").and_then(|v| v.as_str()))
+        });
+        if let Some(effort) = effort {
+            if !effort.is_empty() && !out.iter().any(|e| e == effort) {
+                out.push(effort.to_string());
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn parse_provider_models(v: &serde_json::Value) -> Vec<ProviderModelInfo> {
+    let arr = v
+        .as_array()
+        .or_else(|| v.get("data").and_then(|d| d.as_array()))
+        .or_else(|| v.get("models").and_then(|d| d.as_array()));
+    let Some(arr) = arr else {
+        return vec![];
+    };
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for m in arr {
+        let id = if let Some(s) = m.as_str() {
+            s.to_string()
+        } else {
+            m.get("id")
+                .and_then(|x| x.as_str())
+                .or_else(|| m.get("model").and_then(|x| x.as_str()))
+                .unwrap_or("")
+                .to_string()
+        };
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        let display_name = m
+            .get("display_name")
+            .and_then(|x| x.as_str())
+            .or_else(|| m.get("displayName").and_then(|x| x.as_str()))
+            .or_else(|| m.get("name").and_then(|x| x.as_str()))
+            .map(str::to_string);
+        let description = m
+            .get("description")
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        let context_window = ["context_window", "context_length", "max_input_tokens"]
+            .iter()
+            .find_map(|k| m.get(*k).and_then(|x| x.as_u64()));
+        out.push(ProviderModelInfo {
+            id,
+            display_name,
+            description,
+            context_window,
+            reasoning_levels: parse_reasoning_levels(m),
+        });
+    }
+    out
+}
+
+/// Fetch a provider's model catalog. `auth_style` is `"bearer"` (Codex / most gateways),
+/// `"x-api-key"` (Anthropic-style Claude credentials), or empty/None for keyless local servers.
+pub async fn list_provider_models(
+    base_url: String,
+    api_key: Option<String>,
+    auth_style: Option<String>,
+) -> Result<ProviderModelList, String> {
+    let url = provider_models_url(&base_url);
+    if url.is_empty() {
+        return Err("Base URL is required".to_string());
+    }
+    log::debug!("[diagnostics] list_provider_models: url={}", url);
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("HTTP client build failed: {}", e))?;
+
+    let mut req = client.get(&url);
+    if let Some(key) = api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+        req = if auth_style.as_deref() == Some("x-api-key") {
+            req.header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01")
+        } else {
+            req.header("authorization", format!("Bearer {}", key))
+        };
+    }
+
+    let resp = req.send().await.map_err(|e| {
+        if e.is_timeout() {
+            "Request timed out".to_string()
+        } else if e.is_connect() {
+            "Connection refused — is the provider running?".to_string()
+        } else {
+            format!("Request failed: {}", e)
+        }
+    })?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let summary: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let summary: String = summary.chars().take(300).collect();
+        return Err(format!("HTTP {}: {}", status.as_u16(), summary));
+    }
+
+    let json: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid model list response: {}", e))?;
+    let models = parse_provider_models(&json);
+    log::debug!(
+        "[diagnostics] list_provider_models: {} model(s)",
+        models.len()
+    );
+    // Keep Codex's metadata catalog in sync with what the provider currently serves, so its
+    // spawn can pass `-c model_catalog_json=…` and stop warning about unknown model metadata.
+    if let Err(e) = crate::agent::codex_catalog::write_catalog(&base_url, &models) {
+        log::warn!("[diagnostics] failed to write codex model catalog: {}", e);
+    }
+    Ok(ProviderModelList {
+        models,
+        fetched_at: now_iso(),
+    })
 }
 
 /// Platform-aware message for missing SSH binaries.
@@ -1334,6 +1494,78 @@ fn list_lock_files_at(home: &Path) -> Vec<String> {
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_models_url_handles_v1_and_bare_bases() {
+        assert_eq!(
+            provider_models_url("http://127.0.0.1:3425/v1"),
+            "http://127.0.0.1:3425/v1/models"
+        );
+        assert_eq!(
+            provider_models_url("http://127.0.0.1:3425/v1/"),
+            "http://127.0.0.1:3425/v1/models"
+        );
+        assert_eq!(
+            provider_models_url("https://api.deepseek.com/anthropic"),
+            "https://api.deepseek.com/anthropic/v1/models"
+        );
+        assert_eq!(
+            provider_models_url("http://127.0.0.1:3425"),
+            "http://127.0.0.1:3425/v1/models"
+        );
+        assert_eq!(provider_models_url("   "), "");
+    }
+
+    #[test]
+    fn parse_provider_models_accepts_common_shapes_and_dedupes() {
+        // OpenAI/Anthropic shape.
+        let v = serde_json::json!({
+            "data": [
+                {"id": "gpt-6.1-sol", "display_name": "GPT-6.1 Sol"},
+                {"id": "gpt-6.1-sol", "display_name": "duplicate"},
+                {"id": "glm-5.3", "displayName": "GLM 5.3", "description": "fast"},
+                {"name": "no-id"}
+            ]
+        });
+        let models = parse_provider_models(&v);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gpt-6.1-sol");
+        assert_eq!(models[0].display_name.as_deref(), Some("GPT-6.1 Sol"));
+        assert_eq!(models[1].id, "glm-5.3");
+        assert_eq!(models[1].description.as_deref(), Some("fast"));
+
+        // Bare array of ids.
+        let v = serde_json::json!(["a", "b", "a"]);
+        let models = parse_provider_models(&v);
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+
+        // `models` wrapper.
+        let v = serde_json::json!({"models": [{"model": "m-1"}]});
+        let models = parse_provider_models(&v);
+        assert_eq!(models[0].id, "m-1");
+
+        // Gateway metadata used by the Codex catalog.
+        let v = serde_json::json!({
+            "data": [{
+                "id": "opencode-go/deepseek-v4.1-flash",
+                "context_length": 1000000,
+                "reasoning_levels": ["low", "high"],
+                "supported_reasoning_levels": [{"effort": "low"}, {"effort": "max"}]
+            }]
+        });
+        let m = &parse_provider_models(&v)[0];
+        assert_eq!(m.context_window, Some(1_000_000));
+        assert_eq!(
+            m.reasoning_levels.as_deref(),
+            Some(&["low".to_string(), "high".to_string()][..])
+        );
+
+        // Unknown shape → empty, not an error.
+        assert!(parse_provider_models(&serde_json::json!({"x": 1})).is_empty());
+    }
 
     #[test]
     fn test_check_project_init_no_dir() {

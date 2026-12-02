@@ -14,6 +14,9 @@
     getCliModels,
     getModelsForAgent,
     getCodexDefaultModel,
+    setCodexProviderModel,
+    setProviderModelSource,
+    startProviderModelPolling,
     loadCodexModels,
     loadCodexModelsLive,
     canResumeNow,
@@ -141,6 +144,12 @@
   // ── UI-only state (not in store) ──
   let middlewareReady = $state(false);
   let settings = $state<UserSettings | null>(null);
+
+  // Keep the Codex model catalog aware of the provider-pinned model (chat reloads settings
+  // here, e.g. after clearing the provider from the auth badge).
+  $effect(() => {
+    setCodexProviderModel(settings?.codex_provider?.model, settings?.codex_provider?.name);
+  });
   let xtermRef: XTerminal | undefined = $state();
   let promptRef: PromptInput | undefined = $state();
   let sidebarCollapsed = $state(false);
@@ -792,6 +801,58 @@
   });
 
   let effectiveModels = $derived(getModelsForAgent(effectiveAgent, { platformModels }));
+
+  // Point the shared provider catalog at the active agent's provider and refresh it on the
+  // configured interval. Codex uses the saved codex_provider; Claude uses the active
+  // third-party platform credential (ANTHROPIC_API_KEY → x-api-key, otherwise Bearer).
+  $effect(() => {
+    const agent = effectiveAgent;
+    let stop: (() => void) | undefined;
+
+    if (agent === "codex" && settings?.codex_provider?.base_url) {
+      const cred = settings.codex_provider;
+      setProviderModelSource({
+        agent: "codex",
+        baseUrl: cred.base_url,
+        apiKey: cred.api_key,
+        authStyle: "bearer",
+        refreshSecs: cred.model_refresh_secs,
+        fallbackModels: cred.model
+          ? [{ value: cred.model, displayName: cred.model, description: cred.name }]
+          : [],
+      });
+      stop = startProviderModelPolling(cred.model_refresh_secs);
+    } else if (
+      agent === "claude" &&
+      settings?.auth_mode === "api" &&
+      store.platformId &&
+      store.platformId !== "anthropic"
+    ) {
+      const pid = store.platformId;
+      const cred = findCredential(settings.platform_credentials ?? [], pid);
+      const preset = PLATFORM_PRESETS.find((p) => p.id === pid);
+      const baseUrl = cred?.base_url ?? preset?.base_url ?? "";
+      if (baseUrl) {
+        setProviderModelSource({
+          agent: "claude",
+          baseUrl,
+          apiKey: cred?.api_key,
+          authStyle:
+            (cred?.auth_env_var ?? preset?.auth_env_var) === "ANTHROPIC_API_KEY"
+              ? "x-api-key"
+              : "bearer",
+          refreshSecs: cred?.model_refresh_secs,
+          fallbackModels: platformModels,
+        });
+        stop = startProviderModelPolling(cred?.model_refresh_secs);
+      } else {
+        setProviderModelSource(null);
+      }
+    } else {
+      setProviderModelSource(null);
+    }
+    return stop;
+  });
   let currentEffort = $state("");
   let isCodexAgent = $derived(store.agent === "codex");
   let assistantDisplayName = $derived(isCodexAgent ? "Codex" : t("chat_claude"));
@@ -2711,15 +2772,29 @@
       // Codex (app-server): persist to agent settings + run meta (future spawns) AND, when the
       // session is alive, hot-switch via the control protocol so the override applies on the
       // NEXT turn. No Codex default_model concept — agent settings carry the per-agent model.
-      const [settingsResult, runResult] = await Promise.allSettled([
+      // While a third-party provider is active, spawn uses `codex_provider.model`, so the
+      // switcher must write the provider pin too (otherwise the selection is ignored).
+      const providerPatch =
+        settings?.codex_provider && settings.codex_provider.model !== newModel
+          ? api.updateUserSettings({
+              codex_provider: { ...settings.codex_provider, model: newModel },
+            } as Partial<UserSettings>)
+          : Promise.resolve(null);
+      const [settingsResult, runResult, providerResult] = await Promise.allSettled([
         api.updateAgentSettings("codex", { model: newModel }),
         persistRunModel(),
+        providerPatch,
       ]);
       if (settingsResult.status === "rejected") {
         dbgWarn("chat", "failed to persist codex agent settings", settingsResult.reason);
       }
       if (runResult.status === "rejected") {
         dbgWarn("chat", "failed to persist codex run model", runResult.reason);
+      }
+      if (providerResult.status === "rejected") {
+        dbgWarn("chat", "failed to persist codex provider model", providerResult.reason);
+      } else if (providerResult.value) {
+        settings = providerResult.value;
       }
       if (store.sessionAlive && store.run) {
         try {

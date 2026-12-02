@@ -831,6 +831,21 @@ pub async fn dispatch_command(
             .await?;
             serde_json::to_value(result).map_err(|e| e.to_string())
         }
+        "list_provider_models" => {
+            let base_url = extract_str(&params, "base_url")?;
+            let api_key = params
+                .get("api_key")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let auth_style = params
+                .get("auth_style")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let result =
+                crate::commands::diagnostics::list_provider_models(base_url, api_key, auth_style)
+                    .await?;
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
         "test_remote_host" => {
             let host = extract_str(&params, "host")?;
             let user = extract_str(&params, "user")?;

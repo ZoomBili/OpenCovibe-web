@@ -22,6 +22,7 @@ import type {
   BusEvent,
   CliInfo,
   CodexModelList,
+  ProviderModelList,
   SessionMode,
   TeamSummary,
   TeamConfig,
@@ -574,6 +575,23 @@ export async function getCodexModels(forceRefresh?: boolean): Promise<CodexModel
   const list = await invoke<CodexModelList>("get_codex_models", { forceRefresh });
   dbg("api", "getCodexModels →", { models: list.models.length });
   return list;
+}
+
+/**
+ * Fetch a third-party provider's model catalog (`GET {base}/v1/models`).
+ * Used by the Codex provider form and Claude platform form for "auto fetch".
+ */
+export async function listProviderModels(params: {
+  baseUrl: string;
+  apiKey?: string;
+  authStyle?: "bearer" | "x-api-key";
+}): Promise<ProviderModelList> {
+  dbg("api", "listProviderModels", { baseUrl: params.baseUrl });
+  return invoke<ProviderModelList>("list_provider_models", {
+    baseUrl: params.baseUrl,
+    apiKey: params.apiKey,
+    authStyle: params.authStyle,
+  });
 }
 
 // Session (event bus)

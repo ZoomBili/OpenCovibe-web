@@ -98,6 +98,9 @@ pub fn build_agent_command(
             // run_agent extra_env). Here we additionally pin the provider-side `--model`.
             if let Some(p) = &settings.codex_provider {
                 args.extend(codex_provider_config_args(p));
+                // Give Codex metadata for the gateway model, otherwise it warns about fallback
+                // metadata on every launch (see agent::codex_catalog).
+                args.extend(crate::agent::codex_catalog::catalog_config_args(p));
                 if !p.model.is_empty() {
                     args.push("--model".to_string());
                     args.push(p.model.clone());
@@ -446,6 +449,8 @@ mod tests {
             wire_api: "responses".into(),
             model: "openai/gpt-5.5".into(),
             api_key: Some("sk-secret".into()),
+            model_auto: false,
+            model_refresh_secs: None,
         });
         // New session
         let (_, args) = build_agent_command("codex", "q", &s, false, None, &[]).unwrap();
@@ -482,6 +487,8 @@ mod tests {
             wire_api: "responses".into(),
             model: "openai/gpt-5.5".into(),
             api_key: Some("sk-secret".into()),
+            model_auto: false,
+            model_refresh_secs: None,
         };
         // Config args: the -c overrides, NOT --model, and never the api key.
         let args = codex_provider_config_args(&p);

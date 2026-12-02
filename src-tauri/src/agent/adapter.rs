@@ -171,6 +171,18 @@ pub fn build_adapter_settings(
         None
     };
 
+    // A Codex third-party provider pins its provider-side model, and that pin must beat the
+    // generic agent/default/UI chain. The exec transport already skips its own `--model` when
+    // the provider pins one, but app-server sends `adapter.model` in `thread/start` — so a
+    // leftover UI value (e.g. "config foo" or a first-party id) would reach the gateway and
+    // 404. Empty provider.model means "use Codex's own default", leaving the chain untouched.
+    let model = codex_provider
+        .as_ref()
+        .map(|p| p.model.trim())
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .or(model);
+
     // Mutual exclusion: system_prompt takes priority over append_system_prompt
     if system_prompt.is_some() && append_system_prompt.is_some() {
         log::warn!("[adapter] both system_prompt and append_system_prompt are set; system_prompt takes priority");
@@ -767,11 +779,52 @@ mod tests {
     }
 
     #[test]
-    fn test_adapter_codex_profile_empty_filtered_to_none() {
+    fn test_adapter_codex_provider_model_overrides_agent_and_ui_model() {
+        // Reproduces the app-server 404: a stale/typo'd agent model was sent to the gateway
+        // because build_adapter_settings let it win over the provider-pinned model.
         let mut agent = AgentSettings::default_for("codex");
-        agent.profile = Some(String::new()); // empty string from UI clear
-        let user = make_user_settings();
+        agent.model = Some("config xingchiapi/gpt-6.1-sol".to_string());
+        let mut user = make_user_settings();
+        user.codex_provider = Some(crate::models::CodexProviderCredential {
+            id: "custom".to_string(),
+            name: "Custom".to_string(),
+            base_url: "http://127.0.0.1:3425/v1".to_string(),
+            env_key: "OPENAI_API_KEY".to_string(),
+            wire_api: "responses".to_string(),
+            model: "xingchiapi/gpt-6.1-sol".to_string(),
+            api_key: Some("sk-test".to_string()),
+            model_auto: false,
+            model_refresh_secs: None,
+        });
+
+        // Explicit UI override must not beat the pin either — spawn uses the pin regardless.
+        let adapter = build_adapter_settings(&agent, &user, Some("gpt-5.5".to_string()));
+        assert_eq!(
+            adapter.model.as_deref(),
+            Some("xingchiapi/gpt-6.1-sol"),
+            "provider-pinned model must win on every transport"
+        );
+    }
+
+    #[test]
+    fn test_adapter_codex_provider_empty_model_keeps_agent_model() {
+        // An empty provider.model means "Codex default"; the normal chain still applies.
+        let mut agent = AgentSettings::default_for("codex");
+        agent.model = Some("gpt-5.5".to_string());
+        let mut user = make_user_settings();
+        user.codex_provider = Some(crate::models::CodexProviderCredential {
+            id: "custom".to_string(),
+            name: "Custom".to_string(),
+            base_url: "http://127.0.0.1:3425/v1".to_string(),
+            env_key: "OPENAI_API_KEY".to_string(),
+            wire_api: "responses".to_string(),
+            model: "   ".to_string(),
+            api_key: None,
+            model_auto: false,
+            model_refresh_secs: None,
+        });
+
         let adapter = build_adapter_settings(&agent, &user, None);
-        assert_eq!(adapter.profile, None);
+        assert_eq!(adapter.model.as_deref(), Some("gpt-5.5"));
     }
 }
